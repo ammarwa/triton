@@ -6,6 +6,8 @@
 #include "Profiler/Cupti/CuptiProfiler.h"
 #include "Profiler/Instrumentation/InstrumentationProfiler.h"
 #include "Profiler/Roctracer/RoctracerProfiler.h"
+#include "Profiler/RocProfiler/RocProfilerSDKProfiler.h"
+#include "Utility/RocmVersion.h"
 #include "Utility/String.h"
 
 namespace proton {
@@ -16,7 +18,15 @@ Profiler *makeProfiler(const std::string &name) {
   if (proton::toLower(name) == "cupti") {
     return &CuptiProfiler::instance();
   } else if (proton::toLower(name) == "roctracer") {
-    return &RoctracerProfiler::instance();
+    // Auto-select based on ROCm version
+    if (shouldUseRocProfilerSDK()) {
+      return &RocProfilerSDKProfiler::instance();
+    } else {
+      return &RoctracerProfiler::instance();
+    }
+  } else if (proton::toLower(name) == "rocprofiler") {
+    // Explicit selection of rocprofiler-sdk
+    return &RocProfilerSDKProfiler::instance();
   } else if (proton::toLower(name) == "instrumentation") {
     return &InstrumentationProfiler::instance();
   }

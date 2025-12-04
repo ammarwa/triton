@@ -10,6 +10,16 @@ endif()
 if(NOT ROCTRACER_INCLUDE_DIR)
   message(FATAL_ERROR "ROCTRACER include directory not defined")
 endif()
+# ROCprofiler-SDK is optional (ROCm 7.0+)
+if(NOT ROCPROFILER_INCLUDE_DIR)
+  if(EXISTS "/opt/rocm/include/rocprofiler-sdk")
+    set(ROCPROFILER_INCLUDE_DIR "/opt/rocm/include")
+  elseif(EXISTS "/opt/rocm-7.0.0/include/rocprofiler-sdk")
+    set(ROCPROFILER_INCLUDE_DIR "/opt/rocm-7.0.0/include")
+  else()
+    message(STATUS "ROCprofiler-SDK not found - will use roctracer only")
+  endif()
+endif()
 if(NOT JSON_INCLUDE_DIR)
   message(FATAL_ERROR "JSON include directory not defined")
 endif()
@@ -40,6 +50,14 @@ function(add_proton_library name)
       "${PROTON_COMMON_DIR}/include"
       "${PROTON_SRC_DIR}/include"
   )
+
+  # Add ROCprofiler-SDK include directory if available
+  if(ROCPROFILER_INCLUDE_DIR)
+    target_include_directories(${name}
+      SYSTEM PRIVATE
+        "${ROCPROFILER_INCLUDE_DIR}"
+    )
+  endif()
 
   # If HIP is AMD-based
   target_compile_definitions(${name} PRIVATE __HIP_PLATFORM_AMD__)
