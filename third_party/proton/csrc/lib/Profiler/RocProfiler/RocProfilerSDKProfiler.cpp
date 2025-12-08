@@ -79,6 +79,16 @@ public:
   }
 };
 
+// Store HIP API information for correlation with kernel dispatches
+struct HipApiInfo {
+  std::string apiName;
+  uint64_t startTime;
+  uint64_t endTime;
+};
+
+static std::unordered_map<uint64_t, HipApiInfo> hipApiCorrelationMap;
+static std::mutex hipApiCorrelationMutex;
+
 // Convert kernel dispatch record to metric
 std::shared_ptr<Metric>
 convertKernelDispatchToMetric(
@@ -116,55 +126,73 @@ std::string getHipApiName(uint32_t operation_id) {
 }
 
 // Convert HIP API record to metric
+// Convert HIP API record to a FlexibleMetric containing timing information
 std::shared_ptr<Metric>
 convertHipApiToMetric(
     const rocprofiler_buffer_tracing_hip_api_record_t *record,
     const std::string &apiName) {
+  // Validate timestamps
   if (record->start_timestamp >= record->end_timestamp) {
     return nullptr;
   }
 
-  // HIP API calls are on the host, use FlexibleMetric with duration
+  // Calculate duration in nanoseconds
   uint64_t duration = record->end_timestamp - record->start_timestamp;
   return std::make_shared<FlexibleMetric>("time (ns)", duration);
 }
 
-// Process HIP API record
+// Process HIP API record and add it to the profiling tree
+// If the API call is correlated with a tracked scope, add it as a child operation
+// Otherwise, store it for potential correlation with kernel dispatches
 void processHipApi(
     RocProfilerSDKProfiler::CorrIdToExternIdMap &corrIdToExternId,
     std::set<Data *> &dataSet,
     const rocprofiler_buffer_tracing_hip_api_record_t *record) {
 
   auto correlationId = record->correlation_id.internal;
-
-  if (!corrIdToExternId.contain(correlationId))
-    return;
-
-  auto [parentId, numInstances] = corrIdToExternId.at(correlationId);
-
-  if (parentId == Scope::DummyScopeId)
-    return;
-
   std::string apiName = getHipApiName(record->operation);
 
   auto metric = convertHipApiToMetric(record, apiName);
   if (!metric)
     return;
 
-  for (auto *data : dataSet) {
-    auto scopeId = data->addOp(parentId, apiName);
-    data->addMetric(scopeId, metric);
-  }
+  // Check if we have a correlation for this API call
+  if (corrIdToExternId.contain(correlationId)) {
+    // Correlated API call - add under the tracked scope
+    auto [parentId, numInstances] = corrIdToExternId.at(correlationId);
 
-  --numInstances;
-  if (numInstances == 0) {
-    corrIdToExternId.erase(correlationId);
+    if (parentId != Scope::DummyScopeId) {
+      // Calculate duration and add metrics using map-based approach for proper serialization
+      uint64_t duration = record->end_timestamp - record->start_timestamp;
+
+      for (auto *data : dataSet) {
+        auto scopeId = data->addOp(parentId, apiName);
+        data->addMetrics(scopeId, {{"time (ns)", duration}});
+      }
+
+      // Decrement instance count and clean up if no more instances expected
+      --numInstances;
+      if (numInstances == 0) {
+        corrIdToExternId.erase(correlationId);
+      } else {
+        corrIdToExternId[correlationId].second = numInstances;
+      }
+    }
   } else {
-    corrIdToExternId[correlationId].second = numInstances;
+    // Uncorrelated API call - store for potential kernel dispatch correlation
+    // This allows kernel dispatches to find their parent HIP API call
+    std::lock_guard<std::mutex> lock(hipApiCorrelationMutex);
+    hipApiCorrelationMap[correlationId] = {
+      apiName,
+      record->start_timestamp,
+      record->end_timestamp
+    };
   }
 }
 
-// Process kernel dispatch record
+// Process kernel dispatch record and add it to the profiling tree
+// Handles both correlated and uncorrelated kernel dispatches
+// Creates hierarchy: Scope -> [HIP API] -> Kernel when HIP API correlation exists
 void processKernelDispatch(
     RocProfilerSDKProfiler::CorrIdToExternIdMap &corrIdToExternId,
     size_t externId, std::set<Data *> &dataSet,
@@ -176,6 +204,20 @@ void processKernelDispatch(
 
   auto correlationId = record->correlation_id.internal;
 
+  // First check if this kernel dispatch is correlated with a HIP API call
+  HipApiInfo hipApiInfo;
+  bool hasHipApiCorrelation = false;
+  {
+    std::lock_guard<std::mutex> lock(hipApiCorrelationMutex);
+    auto it = hipApiCorrelationMap.find(correlationId);
+    if (it != hipApiCorrelationMap.end()) {
+      hipApiInfo = it->second;
+      hasHipApiCorrelation = true;
+      // Remove from map after use to avoid memory growth
+      hipApiCorrelationMap.erase(it);
+    }
+  }
+
   if (!corrIdToExternId.contain(correlationId))
     return;
 
@@ -185,19 +227,51 @@ void processKernelDispatch(
   if (!metric)
     return;
 
-  if (!isGraph) {
-    for (auto *data : dataSet) {
-      auto scopeId = parentId;
-      if (isAPI) {
-        scopeId = data->addOp(parentId, kernelName);
+  // If we have a correlated HIP API call, create the hierarchy: HIP API -> Kernel
+  if (hasHipApiCorrelation) {
+    // Calculate HIP API timing duration
+    uint64_t hipApiDuration = hipApiInfo.endTime - hipApiInfo.startTime;
+
+    if (!isGraph) {
+      for (auto *data : dataSet) {
+        // Add HIP API node as parent
+        auto hipApiScopeId = data->addOp(parentId, hipApiInfo.apiName);
+        data->addMetrics(hipApiScopeId, {{"time (ns)", hipApiDuration}});
+
+        // Add kernel as child of HIP API
+        if (isAPI) {
+          auto kernelScopeId = data->addOp(hipApiScopeId, kernelName);
+          data->addMetric(kernelScopeId, metric);
+        } else {
+          data->addMetric(hipApiScopeId, metric);
+        }
       }
-      data->addMetric(scopeId, metric);
+    } else {
+      // Graph kernels
+      for (auto *data : dataSet) {
+        auto hipApiScopeId = data->addOp(parentId, hipApiInfo.apiName);
+        data->addMetrics(hipApiScopeId, {{"time (ns)", hipApiDuration}});
+
+        auto kernelScopeId = data->addOp(hipApiScopeId, kernelName);
+        data->addMetric(kernelScopeId, metric);
+      }
     }
   } else {
-    // Graph kernels
-    for (auto *data : dataSet) {
-      auto externId = data->addOp(parentId, kernelName);
-      data->addMetric(externId, metric);
+    // No HIP API correlation - use existing logic
+    if (!isGraph) {
+      for (auto *data : dataSet) {
+        auto scopeId = parentId;
+        if (isAPI) {
+          scopeId = data->addOp(parentId, kernelName);
+        }
+        data->addMetric(scopeId, metric);
+      }
+    } else {
+      // Graph kernels
+      for (auto *data : dataSet) {
+        auto externId = data->addOp(parentId, kernelName);
+        data->addMetric(externId, metric);
+      }
     }
   }
 
@@ -308,6 +382,30 @@ struct RocProfilerSDKProfiler::RocProfilerSDKProfilerPimpl
       StreamToCapture;
 };
 
+// HIP API callback - called synchronously when HIP APIs are invoked
+// Maps the API call's correlation ID to the current scope for later trace reconstruction
+static void hipApiCallback(rocprofiler_callback_tracing_record_t record,
+                           rocprofiler_user_data_t *user_data,
+                           void *callback_data) {
+  // Only process HIP Runtime API tracing
+  if (record.kind != ROCPROFILER_CALLBACK_TRACING_HIP_RUNTIME_API) {
+    return;
+  }
+
+  auto &profiler = dynamic_cast<RocProfilerSDKProfiler &>(RocProfilerSDKProfiler::instance());
+
+  // Only process ENTER phase to correlate the API call with the current scope
+  if (record.phase == ROCPROFILER_CALLBACK_PHASE_ENTER) {
+    // Extract the correlation ID from the record
+    uint64_t correlation_id = record.correlation_id.internal;
+
+    // Map this correlation ID to the current external ID (current scope on stack)
+    // numInstances is 1 for regular API calls (could be more for graphs)
+    size_t numInstances = 1;
+    profiler.correlation.correlate(correlation_id, numInstances);
+  }
+}
+
 // Code object callback - free function in proton namespace
 static void codeObjectCallback(rocprofiler_callback_tracing_record_t record,
                                 rocprofiler_user_data_t *user_data,
@@ -331,35 +429,47 @@ static void codeObjectCallback(rocprofiler_callback_tracing_record_t record,
   }
 }
 
-// HIP API callback - free function in proton namespace
-static void hipApiCallback(rocprofiler_callback_tracing_record_t record,
-                           rocprofiler_user_data_t *user_data,
-                           void *callback_data) {
-  auto &profiler =
-      dynamic_cast<RocProfilerSDKProfiler &>(RocProfilerSDKProfiler::instance());
-  auto *pImpl = dynamic_cast<RocProfilerSDKProfiler::RocProfilerSDKProfilerPimpl *>(
-      profiler.pImpl.get());
+// External correlation ID request callback (NOT CURRENTLY USED)
+// This implementation uses push/pop APIs instead of callback-based correlation
+// Kept for potential future use
+static int externalCorrelationIdRequestCallback(
+    rocprofiler_thread_id_t thread_id,
+    rocprofiler_context_id_t context,
+    rocprofiler_external_correlation_id_request_kind_t kind,
+    rocprofiler_tracing_operation_t operation,
+    uint64_t internal_correlation_id,
+    rocprofiler_user_data_t* external_correlation_id,
+    void* user_data) {
 
-  if (record.kind != ROCPROFILER_CALLBACK_TRACING_HIP_RUNTIME_API)
-    return;
+  (void)thread_id;
+  (void)context;
+  (void)kind;
+  (void)operation;
+  (void)internal_correlation_id;
+  (void)user_data;
 
-  auto *data =
-      static_cast<rocprofiler_callback_tracing_hip_api_data_t *>(record.payload);
+  auto &profiler = dynamic_cast<RocProfilerSDKProfiler &>(RocProfilerSDKProfiler::instance());
 
-  // Track kernel launches for graph capture
-  // This is a simplified version - full implementation would need to handle
-  // all the HIP API calls similar to the roctracer version
+  // Get the current externId from Proton's correlation stack
+  if (profiler.correlation.externIdQueue.size() > 0) {
+    size_t externId = profiler.correlation.externIdQueue.back();
+    external_correlation_id->value = externId;
+    return 0; // Success
+  }
 
-  (void)pImpl; // Suppress unused warning for now
-  (void)data;
+  // No externId available
+  external_correlation_id->value = 0;
+  return 1; // Indicate we didn't provide an external ID
 }
 
-// Buffer tracing callback - free function in proton namespace
+// Buffer tracing callback - asynchronously processes completed GPU events
+// Handles both HIP API records and kernel dispatch records
 static void bufferTracingCallback(rocprofiler_context_id_t context,
                                    rocprofiler_buffer_id_t buffer_id,
                                    rocprofiler_record_header_t **headers,
                                    size_t num_headers, void *user_data,
                                    uint64_t drop_count) {
+
   auto &profiler =
       dynamic_cast<RocProfilerSDKProfiler &>(RocProfilerSDKProfiler::instance());
   auto *pImpl = dynamic_cast<RocProfilerSDKProfiler::RocProfilerSDKProfilerPimpl *>(
@@ -367,13 +477,13 @@ static void bufferTracingCallback(rocprofiler_context_id_t context,
   auto dataSet = profiler.getDataSet();
   auto &correlation = profiler.correlation;
 
+  // Warn if rocprofiler dropped records due to buffer overflow
   if (drop_count > 0) {
-    std::cerr << "[PROTON] rocprofiler-sdk dropped " << drop_count
-              << " records" << std::endl;
+    std::cerr << "[PROTON] WARNING: rocprofiler-sdk dropped " << drop_count
+              << " records due to buffer overflow" << std::endl;
   }
 
-  uint64_t maxCorrelationId = 0;
-
+  // Process all records in the buffer
   for (size_t i = 0; i < num_headers; ++i) {
     auto *header = headers[i];
 
@@ -382,18 +492,6 @@ static void bufferTracingCallback(rocprofiler_context_id_t context,
 
       auto *record = static_cast<rocprofiler_buffer_tracing_hip_api_record_t *>(
           header->payload);
-
-      maxCorrelationId = std::max<uint64_t>(maxCorrelationId,
-                                            record->correlation_id.internal);
-
-      // Debug: Check if we're receiving HIP API records
-      static int hip_api_count = 0;
-      if (hip_api_count++ < 5) {
-        std::cerr << "[PROTON] HIP API record: operation=" << record->operation
-                  << " corr_id=" << record->correlation_id.internal
-                  << " has_corr=" << correlation.corrIdToExternId.contain(record->correlation_id.internal)
-                  << std::endl;
-      }
 
       // Process HIP API call and add to profiling tree
       processHipApi(correlation.corrIdToExternId, dataSet, record);
@@ -405,17 +503,23 @@ static void bufferTracingCallback(rocprofiler_context_id_t context,
           static_cast<rocprofiler_buffer_tracing_kernel_dispatch_record_t *>(
               header->payload);
 
-      maxCorrelationId = std::max<uint64_t>(maxCorrelationId,
-                                            record->correlation_id.internal);
+      // Try to get externId from rocprofiler's external correlation ID first
+      size_t externId = 0;
+      if (record->correlation_id.external.value != 0) {
+        // rocprofiler provided an external correlation ID - use it directly
+        externId = record->correlation_id.external.value;
+      } else {
+        // Fall back to checking corrIdToExternId map (for internal correlation)
+        bool hasCorrelation =
+            correlation.corrIdToExternId.contain(record->correlation_id.internal);
 
-      bool hasCorrelation =
-          correlation.corrIdToExternId.contain(record->correlation_id.internal);
+        if (!hasCorrelation)
+          continue;
 
-      if (!hasCorrelation)
-        continue;
+        externId = correlation.corrIdToExternId.at(
+                                        record->correlation_id.internal).first;
+      }
 
-      auto externId = correlation.corrIdToExternId.at(
-                                      record->correlation_id.internal).first;
       auto isAPI = correlation.apiExternIds.contain(externId);
       bool isGraph =
           pImpl->CorrIdToIsHipGraph.contain(record->correlation_id.internal);
@@ -428,18 +532,20 @@ static void bufferTracingCallback(rocprofiler_context_id_t context,
                             kernelName);
     }
   }
-
-  correlation.complete(maxCorrelationId);
 }
 
 // Tool initialization callback - called by rocprofiler during registration
 static int toolInitCallback(rocprofiler_client_finalize_t fini_func,
                             void *tool_data) {
+  std::cerr << "[PROTON] toolInitCallback() called" << std::endl;
   std::lock_guard<std::mutex> lock(RocProfilerState::initMutex);
 
   if (RocProfilerState::initialized) {
+    std::cerr << "[PROTON] Already initialized, returning" << std::endl;
     return 0; // Already initialized
   }
+
+  std::cerr << "[PROTON] Creating rocprofiler context..." << std::endl;
 
   // Create context using dispatch layer
   auto status = rocprofiler::createContext<false>(&RocProfilerState::globalContext);
@@ -447,6 +553,13 @@ static int toolInitCallback(rocprofiler_client_finalize_t fini_func,
     std::cerr << "[PROTON] Failed to create rocprofiler context: " << status << std::endl;
     return -1;
   }
+
+  // NOTE: We use push/pop APIs for external correlation IDs instead of the callback service
+  // The callback service has thread-local queue issues since externIdQueue is thread_local
+  // but the callback runs on rocprofiler's internal thread.
+  // Using push/pop in startOp/stopOp is more reliable.
+
+  std::cerr << "[PROTON] Using push/pop APIs for external correlation (not callback service)" << std::endl;
 
   // Configure code object tracing for kernel symbol registration
   rocprofiler_tracing_operation_t code_object_ops[] = {
@@ -463,6 +576,21 @@ static int toolInitCallback(rocprofiler_client_finalize_t fini_func,
     std::cerr << "[PROTON] Failed to configure code object tracing: " << status << std::endl;
     return -1;
   }
+
+  // Configure HIP API callback tracing to track operation enter/exit
+  status = rocprofiler::configureCallbackTracingService<false>(
+      RocProfilerState::globalContext,
+      ROCPROFILER_CALLBACK_TRACING_HIP_RUNTIME_API,
+      nullptr, 0,
+      hipApiCallback,
+      nullptr);
+
+  if (status != ROCPROFILER_STATUS_SUCCESS) {
+    std::cerr << "[PROTON] Failed to configure HIP API callback tracing: " << status << std::endl;
+    return -1;
+  }
+
+  std::cerr << "[PROTON] Configured HIP API callback tracing" << std::endl;
 
   // Create buffer using dispatch layer
   constexpr size_t BufferSize = 64 * 1024 * 1024;
@@ -502,6 +630,7 @@ static int toolInitCallback(rocprofiler_client_finalize_t fini_func,
   }
 
   RocProfilerState::initialized = true;
+  std::cerr << "[PROTON] toolInitCallback() completed successfully" << std::endl;
   return 0;
 }
 
@@ -540,6 +669,8 @@ rocprofiler_configure(uint32_t version,
 namespace proton {
 
 void RocProfilerSDKProfiler::RocProfilerSDKProfilerPimpl::doStart() {
+  std::cerr << "[PROTON] RocProfilerSDKProfiler::doStart() called" << std::endl;
+
   // Check if initialization is needed (without holding lock)
   bool needsInit = false;
   {
@@ -608,6 +739,117 @@ RocProfilerSDKProfiler::RocProfilerSDKProfiler() {
 }
 
 RocProfilerSDKProfiler::~RocProfilerSDKProfiler() = default;
+
+void RocProfilerSDKProfiler::startOp(const Scope &scope) {
+  // Call base class implementation to handle correlation tracking
+  GPUProfiler<RocProfilerSDKProfiler>::startOp(scope);
+
+  // Also push to rocprofiler's external correlation ID stack
+  if (RocProfilerState::globalContext.handle != 0) {
+    rocprofiler_thread_id_t thread_id;
+    rocprofiler_get_thread_id(&thread_id);
+
+    rocprofiler_user_data_t ext_corr_id;
+    ext_corr_id.value = scope.scopeId;
+
+    auto status = rocprofiler_push_external_correlation_id(
+        RocProfilerState::globalContext,
+        thread_id,
+        ext_corr_id);
+
+    if (status != ROCPROFILER_STATUS_SUCCESS) {
+      static int error_count = 0;
+      if (error_count++ < 5) {
+        std::cerr << "[PROTON] Failed to push external correlation ID: " << status << std::endl;
+      }
+    } else {
+      static int push_count = 0;
+      if (push_count++ < 10) {
+        std::cerr << "[PROTON] Pushed external correlation ID: " << scope.scopeId << std::endl;
+      }
+    }
+  }
+}
+
+void RocProfilerSDKProfiler::stopOp(const Scope &scope) {
+  // Pop from rocprofiler's external correlation ID stack
+  if (RocProfilerState::globalContext.handle != 0) {
+    rocprofiler_thread_id_t thread_id;
+    rocprofiler_get_thread_id(&thread_id);
+
+    rocprofiler_user_data_t ext_corr_id;
+
+    auto status = rocprofiler_pop_external_correlation_id(
+        RocProfilerState::globalContext,
+        thread_id,
+        &ext_corr_id);
+
+    if (status != ROCPROFILER_STATUS_SUCCESS) {
+      static int error_count = 0;
+      if (error_count++ < 5) {
+        std::cerr << "[PROTON] Failed to pop external correlation ID: " << status << std::endl;
+      }
+    }
+  }
+
+  // Call base class implementation to handle correlation tracking
+  GPUProfiler<RocProfilerSDKProfiler>::stopOp(scope);
+}
+
+// Called when entering a proton.scope() - sets up correlation tracking
+void RocProfilerSDKProfiler::enterScope(const Scope &scope) {
+  // Add scope to stack for tracking current scope hierarchy
+  this->threadState.scopeStack.push_back(scope);
+
+  // Push to externIdQueue for correlation mapping
+  this->correlation.pushExternId(scope.scopeId);
+
+  // Push to rocprofiler's external correlation ID stack for GPU event correlation
+  if (RocProfilerState::globalContext.handle != 0) {
+    rocprofiler_thread_id_t thread_id;
+    rocprofiler_get_thread_id(&thread_id);
+
+    rocprofiler_user_data_t ext_corr_id;
+    ext_corr_id.value = scope.scopeId;
+
+    auto status = rocprofiler_push_external_correlation_id(
+        RocProfilerState::globalContext,
+        thread_id,
+        ext_corr_id);
+
+    if (status != ROCPROFILER_STATUS_SUCCESS) {
+      std::cerr << "[PROTON] ERROR: Failed to push external correlation ID: " << status << std::endl;
+    }
+  }
+}
+
+// Called when exiting a proton.scope() - tears down correlation tracking
+void RocProfilerSDKProfiler::exitScope(const Scope &scope) {
+  // Pop from externIdQueue
+  this->correlation.popExternId();
+
+  // Pop from rocprofiler's external correlation ID stack
+  if (RocProfilerState::globalContext.handle != 0) {
+    rocprofiler_thread_id_t thread_id;
+    rocprofiler_get_thread_id(&thread_id);
+
+    rocprofiler_user_data_t ext_corr_id;
+
+    auto status = rocprofiler_pop_external_correlation_id(
+        RocProfilerState::globalContext,
+        thread_id,
+        &ext_corr_id);
+
+    if (status != ROCPROFILER_STATUS_SUCCESS) {
+      std::cerr << "[PROTON] ERROR: Failed to pop external correlation ID: " << status << std::endl;
+    }
+  }
+
+  // Pop from scope stack
+  if (!this->threadState.scopeStack.empty()) {
+    this->threadState.scopeStack.pop_back();
+  }
+}
 
 void RocProfilerSDKProfiler::doSetMode(
     const std::vector<std::string> &modeAndOptions) {

@@ -66,9 +66,9 @@ void throwIfSessionNotInitialized(
 } // namespace
 
 void Session::activate() {
+  profiler->registerData(data.get());  // Register Data BEFORE starting
   profiler->start();
   profiler->flush();
-  profiler->registerData(data.get());
 }
 
 void Session::deactivate() {
