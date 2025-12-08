@@ -10,6 +10,16 @@ endif()
 if(NOT ROCTRACER_INCLUDE_DIR)
   message(FATAL_ERROR "ROCTRACER include directory not defined")
 endif()
+# ROCprofiler-SDK is optional (ROCm 7.0+)
+if(NOT ROCPROFILER_INCLUDE_DIR)
+  if(EXISTS "/opt/rocm/include/rocprofiler-sdk")
+    set(ROCPROFILER_INCLUDE_DIR "/opt/rocm/include")
+  elseif(EXISTS "/opt/rocm-7.0.0/include/rocprofiler-sdk")
+    set(ROCPROFILER_INCLUDE_DIR "/opt/rocm-7.0.0/include")
+  else()
+    message(STATUS "ROCprofiler-SDK not found - will use roctracer only")
+  endif()
+endif()
 if(NOT JSON_INCLUDE_DIR)
   message(FATAL_ERROR "JSON include directory not defined")
 endif()
@@ -40,6 +50,14 @@ function(add_proton_library name)
       "${PROTON_COMMON_DIR}/include"
       "${PROTON_SRC_DIR}/include"
   )
+
+  # Add ROCprofiler-SDK include directory if available
+  if(ROCPROFILER_INCLUDE_DIR)
+    target_include_directories(${name}
+      SYSTEM PRIVATE
+        "${ROCPROFILER_INCLUDE_DIR}"
+    )
+  endif()
 
   # If HIP is AMD-based
   target_compile_definitions(${name} PRIVATE __HIP_PLATFORM_AMD__)
@@ -78,6 +96,21 @@ endforeach()
 add_library(proton SHARED ${_proton_obj_sources})
 
 target_link_libraries(proton PRIVATE Python3::Module)
+
+# Link rocprofiler-sdk library if available
+if(ROCPROFILER_INCLUDE_DIR)
+  find_library(ROCPROFILER_SDK_LIB
+    NAMES rocprofiler-sdk
+    PATHS /opt/rocm/lib /opt/rocm-7.0.0/lib
+    NO_DEFAULT_PATH)
+  if(ROCPROFILER_SDK_LIB)
+    target_link_libraries(proton PRIVATE ${ROCPROFILER_SDK_LIB})
+    message(STATUS "Linking rocprofiler-sdk: ${ROCPROFILER_SDK_LIB}")
+  else()
+    message(STATUS "rocprofiler-sdk library not found - external correlation may not work")
+  endif()
+endif()
+
 # Apply any macOS linker flags or extra link options
 if(PROTON_PYTHON_LDFLAGS)
   target_link_options(proton PRIVATE ${PROTON_PYTHON_LDFLAGS})
